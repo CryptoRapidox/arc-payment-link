@@ -35,6 +35,9 @@ export function formatAmount(amount: string): string {
   return fraction ? `${grouped}.${fraction}` : grouped;
 }
 
+// Next.js adds its base path to <Link> only, so links built by hand must include it themselves.
+const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
+
 export function buildPayPath(link: PaymentLink, tx?: Hash): string {
   const params = new URLSearchParams({
     to: link.to,
@@ -44,7 +47,7 @@ export function buildPayPath(link: PaymentLink, tx?: Hash): string {
   });
   if (link.note) params.set("note", link.note);
   if (tx) params.set("tx", tx);
-  return `/pay/?${params.toString()}`;
+  return `${BASE_PATH}/pay/?${params.toString()}`;
 }
 
 export function parsePaymentLink(

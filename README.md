@@ -4,7 +4,7 @@ Create a link for a USDC or EURC payment, send it to a client, and let them pay 
 
 Slip is an independent open-source project. It is not affiliated with Arc or Circle.
 
-> **Status:** early test version. It runs on Arc Testnet by default, and its wallet flow still needs a full test against the live network.
+> **Status:** early test version. It runs on Arc Testnet by default. A USDC payment between two wallets has been completed and verified there.
 
 ## How it works
 
@@ -37,7 +37,9 @@ npm run typecheck  # type checks
 npm run build      # static site in out/
 ```
 
-The site in `out/` can be hosted on any static host.
+The site in `out/` can be hosted on any static host. If it is served from a subfolder, set `NEXT_PUBLIC_BASE_PATH` at build time, for example `/arc-payment-link`.
+
+Every push to `main` is tested and published to GitHub Pages by `.github/workflows/pages.yml`.
 
 ## Mainnet
 

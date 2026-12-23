@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeAbiParameters, encodeEventTopics, erc20Abi, type Address, type Log } from "viem";
 import { guillochePaths } from "./guilloche";
 import { amountError, buildPayPath, cleanNote, formatAmount, parsePaymentLink } from "./paymentLink";
@@ -47,6 +47,24 @@ describe("parsePaymentLink", () => {
   it("rejects a malformed transaction reference and accepts a valid one", () => {
     expect(parse({ ...base, tx: "0x123" }).ok).toBe(false);
     expect(parse({ ...base, tx: HASH })).toMatchObject({ ok: true, tx: HASH });
+  });
+});
+
+describe("buildPayPath", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+  const link = { to: TO, amount: "1", token: "USDC", network: "testnet", note: "" } as const;
+
+  it("starts at the site root by default", () => {
+    expect(buildPayPath(link)).toMatch(/^\/pay\/\?to=/);
+  });
+  it("includes the subfolder the site is served from", async () => {
+    vi.stubEnv("NEXT_PUBLIC_BASE_PATH", "/arc-payment-link");
+    vi.resetModules();
+    const fresh = await import("./paymentLink");
+    expect(fresh.buildPayPath(link)).toMatch(/^\/arc-payment-link\/pay\/\?to=/);
   });
 });
 

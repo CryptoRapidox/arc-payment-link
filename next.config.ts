@@ -5,6 +5,8 @@ const nextConfig: NextConfig = {
   output: "export",
   trailingSlash: true,
   images: { unoptimized: true },
+  // Set when the site is served from a subfolder, such as /arc-payment-link on GitHub Pages.
+  basePath: process.env.NEXT_PUBLIC_BASE_PATH || undefined,
   // Keep the build rooted in this project even if a parent folder has its own lockfile.
   turbopack: { root: __dirname },
 };
