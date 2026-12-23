@@ -54,7 +54,7 @@ describe("checkWalletConnection", () => {
 
 describe("payLink", () => {
   afterEach(() => vi.unstubAllGlobals());
-  const link: PaymentLink = { to: RECIPIENT, amount: "1", token: "USDC", network: "testnet", note: "" };
+  const link: PaymentLink = { to: RECIPIENT, amount: "1", token: "USDC", network: "testnet", note: "", id: null };
 
   it("stops before touching the network when the payer is the recipient", async () => {
     const { provider, request } = wallet(() => [RECIPIENT.toLowerCase()]);

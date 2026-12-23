@@ -10,7 +10,14 @@ import {
   type NetworkId,
   type TokenSymbol,
 } from "@/lib/networks";
-import { amountError, buildPayPath, cleanNote, NOTE_MAX_LENGTH, type PaymentLink } from "@/lib/paymentLink";
+import {
+  amountError,
+  buildPayPath,
+  cleanNote,
+  newLinkId,
+  NOTE_MAX_LENGTH,
+  type PaymentLink,
+} from "@/lib/paymentLink";
 import { saveCreatedLink } from "@/lib/storage";
 import { connectWallet, friendlyError } from "@/lib/wallet";
 
@@ -66,6 +73,7 @@ export default function CreatePage() {
       token,
       network,
       note: cleanNote(note),
+      id: newLinkId(),
     };
     saveCreatedLink(link);
     setCopied(false);
@@ -211,6 +219,7 @@ export default function CreatePage() {
               </button>
               <a className="secondary" href={created}>Open link</a>
             </div>
+            <p className="hint">Open this link any time to see whether it has been paid through Slip.</p>
           </div>
         ) : null}
       </section>

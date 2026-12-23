@@ -11,12 +11,17 @@ Slip is an independent open-source project. It is not affiliated with Arc or Cir
 - **No backend and no custody.** Payments go directly from the payer's wallet to the recipient. The app never holds funds or asks for a private key.
 - **The link holds the request.** The recipient, amount, currency, network, and note are all in the URL. Anyone with the link can read them.
 - **Payments are checked on chain.** A payment counts only if the token contract logged an exact transfer of the requested amount to the recipient.
+- **A link knows when it is paid.** Each link has a random ID. The payment goes through Arc's [Memo contract](https://docs.arc.io/arc/concepts/transaction-memos), which logs a hash of the link's terms next to the transfer. Anyone who opens the link sees "Paid" once a transaction contains both the hash and the exact transfer.
 - **History has two sources.** Received payments come from the Arc explorer (or recent blocks on the network if the explorer is down), and the list of created links stays in your browser.
 
 ## Limits to know about
 
-- A link can be paid more than once. The app warns a payer only if the same browser has already paid it.
-- The note is not stored on chain, so it does not prove what a transfer was for.
+- The app stops a second payment when it can see the first one. Two people who pay at the same moment can still both succeed, and a payer can choose to continue when the check is unavailable.
+- A transfer sent straight from a wallet, without opening the link, does not mark the link as paid.
+- Smart contract wallets such as Safe cannot pay a link, because the Memo contract accepts only regular accounts.
+- Links made before link IDs existed still work, but they cannot show that they are paid without a receipt link.
+- If the Arc explorer is down, the app may not be able to tell whether a link is already paid, and it says so.
+- The note itself is not stored on chain, only a hash that includes it. The full link is needed to match a payment to its note.
 - If the Arc explorer is down, the received payments list covers only about the last three hours.
 - The received payments list shows ERC-20 transfers, which is how this app pays. Native USDC sends do not appear in it.
 

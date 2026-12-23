@@ -2,6 +2,7 @@ import { getAddress, isAddress, isHash, type Address, type Hash } from "viem";
 import { NETWORKS, TOKEN_SYMBOLS, type NetworkId, type TokenSymbol } from "./networks";
 
 export const NOTE_MAX_LENGTH = 140;
+export const AMOUNT_DECIMALS = 6;
 
 export type PaymentLink = {
   to: Address;
@@ -9,12 +10,15 @@ export type PaymentLink = {
   token: TokenSymbol;
   network: NetworkId;
   note: string;
+  // Random and unique per link. Null for links made before IDs existed.
+  id: string | null;
 };
 
 export type ParseResult =
   | { ok: true; link: PaymentLink; tx: Hash | null }
   | { ok: false; error: string };
 
+const ID_PATTERN = /^[0-9a-f]{32}$/;
 const AMOUNT_PATTERN = /^\d{1,12}(\.\d{1,6})?$/;
 
 export function amountError(amount: string): string | null {
@@ -26,8 +30,19 @@ export function amountError(amount: string): string | null {
 }
 
 // Removes invisible and direction-changing characters that could disguise what a note says.
+// Cleaning a clean note must not change it, because the note is part of the link's reference.
 export const cleanNote = (note: string) =>
-  note.replace(/\p{C}/gu, " ").trim().slice(0, NOTE_MAX_LENGTH);
+  note
+    .replace(/\p{C}/gu, " ")
+    .trim()
+    .slice(0, NOTE_MAX_LENGTH)
+    .replace(/\p{Cs}$/u, "")
+    .trim();
+
+export const newLinkId = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
 
 export function formatAmount(amount: string): string {
   const [whole, fraction] = amount.split(".");
@@ -46,6 +61,7 @@ export function buildPayPath(link: PaymentLink, tx?: Hash): string {
     net: link.network,
   });
   if (link.note) params.set("note", link.note);
+  if (link.id) params.set("id", link.id);
   if (tx) params.set("tx", tx);
   return `${BASE_PATH}/pay/?${params.toString()}`;
 }
@@ -58,6 +74,7 @@ export function parsePaymentLink(
   const amount = params.get("amount") ?? "";
   const token = params.get("token") ?? "";
   const network = params.get("net") ?? "";
+  const id = params.get("id");
   const tx = params.get("tx");
 
   // Strict mode rejects mixed-case addresses whose checksum fails, which catches edited links.
@@ -75,6 +92,9 @@ export function parsePaymentLink(
   if (network === "mainnet" && !options.mainnetEnabled) {
     return { ok: false, error: "This app only accepts Arc Testnet payments for now." };
   }
+  if (id !== null && !ID_PATTERN.test(id)) {
+    return { ok: false, error: "This link has an invalid reference. Part of it may be missing." };
+  }
   if (tx !== null && !isHash(tx)) {
     return { ok: false, error: "This link has an invalid transaction reference." };
   }
@@ -88,12 +108,13 @@ export function parsePaymentLink(
       token: token as TokenSymbol,
       network: network as NetworkId,
       note: cleanNote(params.get("note") ?? ""),
+      id,
     },
   };
 }
 
 export const linkKey = (link: PaymentLink) =>
-  [link.network, link.to, link.token, link.amount, link.note].join("|");
+  [link.network, link.to, link.token, link.amount, link.note, ...(link.id ? [link.id] : [])].join("|");
 
 // Splits an address into groups of four so people can compare it with what they were told.
 export const chunkAddress = (address: string) =>
