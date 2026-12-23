@@ -4,6 +4,7 @@ import {
   custom,
   erc20Abi,
   formatUnits,
+  getAbiItem,
   http,
   isAddressEqual,
   numberToHex,
@@ -12,11 +13,13 @@ import {
   type Address,
   type EIP1193Provider,
   type Hash,
+  type Log,
 } from "viem";
-import { fetchPaymentPage, type IncomingPayment, type PaymentPage } from "./explorer";
+import { fetchExplorerHead, fetchMemoLogs, fetchPaymentPage, type IncomingPayment, type PaymentPage } from "./explorer";
+import { linkMemoId, MEMO_ADDRESS, memoAbi, transferCallData } from "./memo";
 import { NETWORKS, TOKEN_SYMBOLS, toChain, type Network, type TokenSymbol } from "./networks";
 import type { PaymentLink } from "./paymentLink";
-import { receiptPaysLink } from "./verify";
+import { findPayingMemos, receiptPaysLink } from "./verify";
 
 declare global {
   interface Window {
@@ -25,6 +28,14 @@ declare global {
 }
 
 export class UserFacingError extends Error {}
+
+export class AlreadyPaidError extends Error {
+  constructor(readonly tx: Hash) {
+    super("This link is already paid.");
+  }
+}
+
+export class LookupUnavailableError extends Error {}
 
 const NO_WALLET = "No browser wallet found. Install Rabby or MetaMask, then reload this page.";
 
@@ -117,7 +128,7 @@ export async function checkWalletConnection(
   );
 }
 
-async function expectedValue(network: Network, link: PaymentLink) {
+async function expectedPayment(network: Network, link: PaymentLink) {
   const token = network.tokens[link.token];
   // Arc's docs say to ask the token for its decimals rather than hardcoding them.
   const decimals = await publicClient(network).readContract({
@@ -125,8 +136,70 @@ async function expectedValue(network: Network, link: PaymentLink) {
     abi: erc20Abi,
     functionName: "decimals",
   });
-  return { token, decimals, value: parseUnits(link.amount, decimals) };
+  return {
+    token,
+    decimals,
+    to: link.to,
+    value: parseUnits(link.amount, decimals),
+    memoId: linkMemoId(link),
+  };
 }
+
+const RECENT_BLOCKS = BigInt(5_000);
+
+// The explorer has every payment but can lag, so the newest blocks are read from the network too.
+async function fetchRecentMemoLogs(network: Network, memoId: Hash) {
+  const client = publicClient(network);
+  const head = await client.getBlockNumber();
+  const fromBlock = head > RECENT_BLOCKS ? head - RECENT_BLOCKS : BigInt(0);
+  const logs = await client.getLogs({
+    address: MEMO_ADDRESS,
+    event: getAbiItem({ abi: memoAbi, name: "Memo" }),
+    args: { memoId },
+    fromBlock,
+    toBlock: "latest",
+  });
+  return { logs, fromBlock };
+}
+
+export type LinkLookup = { kind: "paid"; tx: Hash } | { kind: "unpaid" } | { kind: "unknown" };
+
+// Looks for a payment of this link made by anyone. The lookup only suggests transactions; each is
+// confirmed from its receipt. "unpaid" is reported only when every source answered in full and
+// together they cover every block.
+export async function findLinkPayment(link: PaymentLink): Promise<LinkLookup> {
+  const network = NETWORKS[link.network];
+  const memoId = linkMemoId(link);
+  if (!memoId) return { kind: "unknown" };
+  try {
+    const expected = await expectedPayment(network, link);
+    const [indexed, recent, explorerHead] = await Promise.allSettled([
+      fetchMemoLogs(network, memoId),
+      fetchRecentMemoLogs(network, memoId),
+      fetchExplorerHead(network),
+    ]);
+    const logs: Log[] = [
+      ...(indexed.status === "fulfilled" ? indexed.value : []),
+      ...(recent.status === "fulfilled" ? recent.value.logs : []),
+    ];
+    const hashes = new Set(findPayingMemos(logs, expected).map((log) => log.transactionHash));
+    for (const hash of hashes) {
+      const receipt = await publicClient(network).getTransactionReceipt({ hash });
+      if (receiptPaysLink(receipt, expected)) return { kind: "paid", tx: hash };
+    }
+    const complete =
+      indexed.status === "fulfilled" &&
+      recent.status === "fulfilled" &&
+      explorerHead.status === "fulfilled" &&
+      explorerHead.value >= recent.value.fromBlock;
+    return { kind: complete ? "unpaid" : "unknown" };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+// Marks an ordinary account that has delegated to contract code (EIP-7702).
+const DELEGATED_ACCOUNT_PREFIX = "0xef0100";
 
 export type PayStep = "connecting" | "checking" | "confirming" | "settling";
 
@@ -134,6 +207,8 @@ export async function payLink(
   link: PaymentLink,
   onStep: (step: PayStep) => void,
   onSubmitted: (hash: Hash) => void,
+  // Set once the payer has seen that Slip cannot tell whether the link is already paid.
+  acceptUnknown = false,
 ): Promise<Hash> {
   const network = NETWORKS[link.network];
   const chain = toChain(network);
@@ -150,7 +225,15 @@ export async function payLink(
   onStep("checking");
   await checkWalletConnection(getProvider(), network, account);
   const client = publicClient(network);
-  const { token, decimals, value } = await expectedValue(network, link);
+  const { token, decimals, value, memoId } = await expectedPayment(network, link);
+  if (memoId) {
+    const code = await client.getCode({ address: account });
+    if (code && !code.startsWith(DELEGATED_ACCOUNT_PREFIX)) {
+      throw new UserFacingError(
+        "This is a smart contract wallet, which Arc's memo contract does not accept, so nothing was sent. Pay from a regular wallet account instead.",
+      );
+    }
+  }
   const balance = await client.readContract({
     address: token,
     abi: erc20Abi,
@@ -162,18 +245,37 @@ export async function payLink(
       `This wallet has ${formatUnits(balance, decimals)} ${link.token}, which is less than the ${link.amount} ${link.token} requested.`,
     );
   }
-  const { request } = await client.simulateContract({
-    account,
-    address: token,
-    abi: erc20Abi,
-    functionName: "transfer",
-    args: [link.to, value],
-    chain,
-  });
+  const walletClient = createWalletClient({ account, chain, transport: custom(getProvider()) });
+  let submit: () => Promise<Hash>;
+  if (memoId) {
+    // Last check before the wallet opens: someone may have paid since this page loaded.
+    const existing = await findLinkPayment(link);
+    if (existing.kind === "paid") throw new AlreadyPaidError(existing.tx);
+    if (existing.kind === "unknown" && !acceptUnknown) throw new LookupUnavailableError();
+    // The Memo contract makes the transfer as the payer and logs the link's reference with it.
+    const { request } = await client.simulateContract({
+      account,
+      address: MEMO_ADDRESS,
+      abi: memoAbi,
+      functionName: "memo",
+      args: [token, transferCallData(link.to, value), memoId, "0x"],
+      chain,
+    });
+    submit = () => walletClient.writeContract(request);
+  } else {
+    const { request } = await client.simulateContract({
+      account,
+      address: token,
+      abi: erc20Abi,
+      functionName: "transfer",
+      args: [link.to, value],
+      chain,
+    });
+    submit = () => walletClient.writeContract(request);
+  }
 
   onStep("confirming");
-  const walletClient = createWalletClient({ account, chain, transport: custom(getProvider()) });
-  const hash = await walletClient.writeContract(request);
+  const hash = await submit();
   onSubmitted(hash);
 
   onStep("settling");
@@ -185,7 +287,7 @@ export type VerifyResult = "verified" | "mismatch" | "not-found";
 
 export async function verifyPayment(link: PaymentLink, hash: Hash): Promise<VerifyResult> {
   const network = NETWORKS[link.network];
-  const { token, value } = await expectedValue(network, link);
+  const expected = await expectedPayment(network, link);
   let receipt;
   try {
     receipt = await publicClient(network).getTransactionReceipt({ hash });
@@ -193,7 +295,7 @@ export async function verifyPayment(link: PaymentLink, hash: Hash): Promise<Veri
     if ((error as Error).name === "TransactionReceiptNotFoundError") return "not-found";
     throw error;
   }
-  return receiptPaysLink(receipt, { token, to: link.to, value }) ? "verified" : "mismatch";
+  return receiptPaysLink(receipt, expected) ? "verified" : "mismatch";
 }
 
 const SCAN_BATCH_BLOCKS = BigInt(5_000);

@@ -1,4 +1,14 @@
-import { formatUnits, getAddress, isAddress, isHash, type Address, type Hash } from "viem";
+import {
+  formatUnits,
+  getAddress,
+  isAddress,
+  isHash,
+  isHex,
+  type Address,
+  type Hash,
+  type Log,
+} from "viem";
+import { MEMO_ADDRESS } from "./memo";
 import { TOKEN_SYMBOLS, type Network, type TokenSymbol } from "./networks";
 
 export type IncomingPayment = {
@@ -101,4 +111,66 @@ export async function fetchPaymentPage(
     if (page.payments.length > 0 || !page.cursor) break;
   }
   return page;
+}
+
+type RawLog = {
+  address?: { hash?: unknown };
+  topics?: unknown;
+  data?: unknown;
+  transaction_hash?: unknown;
+};
+
+function parseLog(raw: RawLog): Log | null {
+  const { topics, data, transaction_hash: hash } = raw;
+  const address = raw.address?.hash;
+  if (typeof address !== "string" || !isAddress(address, { strict: false })) return null;
+  if (typeof hash !== "string" || !isHash(hash) || !isHex(data)) return null;
+  // The explorer pads the topic list with nulls.
+  const present = Array.isArray(topics) ? topics.filter((topic) => topic !== null) : [];
+  if (!present.every((topic) => isHex(topic))) return null;
+  return {
+    address,
+    topics: present.map((topic) => topic.toLowerCase()),
+    data: data.toLowerCase(),
+    transactionHash: hash,
+  } as unknown as Log;
+}
+
+// The newest block the explorer has processed. Anything after it is missing from its answers.
+export async function fetchExplorerHead(network: Network): Promise<bigint> {
+  const response = await fetch(`${network.explorer}/api/v2/blocks?type=block`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`Explorer responded with ${response.status}`);
+  const body = (await response.json()) as { items?: { height?: unknown }[] } | null;
+  const height = body?.items?.[0]?.height;
+  if (typeof height !== "number") throw new Error("Unexpected explorer response");
+  return BigInt(height);
+}
+
+const MAX_MEMO_PAGES = 3;
+
+// Every log of the Memo contract that carries this reference. Throws if the list is too long to
+// read in full, so that a flood of fake references cannot make a paid link look unpaid.
+export async function fetchMemoLogs(network: Network, memoId: Hash): Promise<Log[]> {
+  const logs: Log[] = [];
+  let next: Record<string, unknown> | null | undefined = {};
+  for (let request = 0; next; request += 1) {
+    if (request === MAX_MEMO_PAGES) throw new Error("Too many logs for this reference");
+    const query = new URLSearchParams(
+      Object.entries({ ...next, topic: memoId }).map(([key, value]) => [key, String(value)]),
+    );
+    const response = await fetch(`${network.explorer}/api/v2/addresses/${MEMO_ADDRESS}/logs?${query}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`Explorer responded with ${response.status}`);
+    const body = (await response.json()) as {
+      items?: unknown;
+      next_page_params?: Record<string, unknown> | null;
+    } | null;
+    if (!Array.isArray(body?.items)) throw new Error("Unexpected explorer response");
+    logs.push(...body.items.map((item) => parseLog((item ?? {}) as RawLog)).filter((log) => log !== null));
+    next = body.next_page_params;
+  }
+  return logs;
 }

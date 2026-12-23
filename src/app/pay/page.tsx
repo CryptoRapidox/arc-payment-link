@@ -1,13 +1,21 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import type { Hash } from "viem";
 import { Slip } from "@/components/Slip";
 import { FAUCET_URL, mainnetEnabled, NETWORKS } from "@/lib/networks";
 import { buildPayPath, formatAmount, linkKey, parsePaymentLink, type PaymentLink } from "@/lib/paymentLink";
 import { loadPaidTx, savePaidTx } from "@/lib/storage";
-import { friendlyError, payLink, verifyPayment, type PayStep } from "@/lib/wallet";
+import {
+  AlreadyPaidError,
+  findLinkPayment,
+  friendlyError,
+  LookupUnavailableError,
+  payLink,
+  verifyPayment,
+  type PayStep,
+} from "@/lib/wallet";
 
 const STEP_TEXT: Record<PayStep, string> = {
   connecting: "Connect your wallet and switch to the right network.",
@@ -18,9 +26,10 @@ const STEP_TEXT: Record<PayStep, string> = {
 
 type Status =
   | { kind: "idle" }
+  | { kind: "looking-up" }
   | { kind: "step"; step: PayStep }
   | { kind: "verifying" }
-  | { kind: "verified"; tx: Hash }
+  | { kind: "verified"; tx: Hash; nothingSent?: boolean }
   | { kind: "mismatch"; tx: Hash }
   | { kind: "not-found"; tx: Hash }
   | { kind: "error"; message: string; tx?: Hash };
@@ -29,9 +38,13 @@ function PayForm({ link, initialTx }: { link: PaymentLink; initialTx: Hash | nul
   const network = NETWORKS[link.network];
   const key = linkKey(link);
   const [status, setStatus] = useState<Status>(
-    initialTx ? { kind: "verifying" } : { kind: "idle" },
+    initialTx ? { kind: "verifying" } : link.id ? { kind: "looking-up" } : { kind: "idle" },
   );
   const [previousTx, setPreviousTx] = useState<Hash | null>(null);
+  const [lookup, setLookup] = useState<"unpaid" | "unknown" | null>(null);
+  const submittedTx = useRef<Hash | null>(null);
+  // Sent from this page but not confirmed yet. Until it is settled, the button must not pay again.
+  const [pendingTx, setPendingTx] = useState<Hash | null>(null);
 
   useEffect(() => {
     setPreviousTx(loadPaidTx(key));
@@ -41,44 +54,94 @@ function PayForm({ link, initialTx }: { link: PaymentLink; initialTx: Hash | nul
     setStatus({ kind: "verifying" });
     try {
       const result = await verifyPayment(link, tx);
+      if (result !== "verified" && link.id) {
+        // The transaction named in the URL is not the payment, but another one may be.
+        const found = await findLinkPayment(link);
+        if (found.kind === "paid") {
+          setStatus({ kind: "verified", tx: found.tx });
+          return found.tx;
+        }
+        setLookup(found.kind);
+      }
+      // The network has a final result without the payment, so paying again is safe.
+      if (result === "mismatch") setPendingTx(null);
       setStatus(result === "verified" ? { kind: "verified", tx } : { kind: result, tx });
-      return result;
+      return result === "verified" ? tx : null;
     } catch (error) {
       setStatus({ kind: "error", message: friendlyError(error), tx });
       return null;
     }
   };
 
+  const lookUp = async () => {
+    setStatus({ kind: "looking-up" });
+    const found = await findLinkPayment(link);
+    if (found.kind === "paid") {
+      setStatus({ kind: "verified", tx: found.tx });
+    } else {
+      setLookup(found.kind);
+      setStatus({ kind: "idle" });
+    }
+  };
+
   useEffect(() => {
+    // Paying from this page puts the transaction in the URL; that payment is already being followed.
+    if (initialTx && initialTx === submittedTx.current) return;
     if (initialTx) void check(initialTx);
-    // Runs once for the transaction named in the link.
+    else if (link.id) void lookUp();
+    // Runs once for the link, or for the transaction named in it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTx]);
 
   const pay = async () => {
     let submitted: Hash | undefined;
     try {
+      if (pendingTx) {
+        const settled = await check(pendingTx);
+        if (settled) savePaidTx(key, settled);
+        return;
+      }
       const tx = await payLink(
         link,
         (step) => setStatus({ kind: "step", step }),
         (hash) => {
           submitted = hash;
+          submittedTx.current = hash;
+          setPendingTx(hash);
           // Keep the reference from the moment it exists, so a closed tab cannot lose it.
           window.history.replaceState(null, "", buildPayPath(link, hash));
         },
+        lookup === "unknown",
       );
-      if ((await check(tx)) === "verified") {
-        savePaidTx(key, tx);
-        setPreviousTx(tx);
+      const settled = await check(tx);
+      if (settled) {
+        savePaidTx(key, settled);
+        setPreviousTx(settled);
       }
     } catch (error) {
-      setStatus({ kind: "error", message: friendlyError(error), tx: submitted });
+      if (error instanceof AlreadyPaidError) {
+        setStatus({ kind: "verified", tx: error.tx, nothingSent: true });
+        return;
+      }
+      if (error instanceof LookupUnavailableError) {
+        setLookup("unknown");
+        setStatus({ kind: "idle" });
+        return;
+      }
+      setStatus({
+        kind: "error",
+        message: submitted
+          ? "Your payment was sent, but the network has not confirmed it yet. Do not pay again. Check it in a minute."
+          : friendlyError(error),
+        tx: submitted,
+      });
     }
   };
 
   const verifiedStamp =
     status.kind === "verified" ? <p className="stamp">Paid</p> : null;
-  const busy = status.kind === "step" || status.kind === "verifying";
+  const busy =
+    status.kind === "step" || status.kind === "verifying" || status.kind === "looking-up";
   const txForLink =
     status.kind === "verified" || status.kind === "mismatch" || status.kind === "not-found"
       ? status.tx
@@ -115,8 +178,14 @@ function PayForm({ link, initialTx }: { link: PaymentLink; initialTx: Hash | nul
                 . Pay again only if a second payment is due.
               </p>
             ) : null}
+            {lookup === "unknown" && !previousTx ? (
+              <p className="caution">
+                Slip could not check whether this link is already paid. Reload this page, or ask the
+                person who sent it, before you pay.
+              </p>
+            ) : null}
             <button type="button" className="primary" onClick={pay} disabled={busy}>
-              {previousTx ? `Pay ${label} again` : `Pay ${label}`}
+              {pendingTx ? "Check payment again" : previousTx ? `Pay ${label} again` : `Pay ${label}`}
             </button>
             {link.network === "testnet" ? (
               <p className="hint">
@@ -126,22 +195,35 @@ function PayForm({ link, initialTx }: { link: PaymentLink; initialTx: Hash | nul
             ) : null}
           </>
         ) : (
-          <p>
-            The network confirms {label} reached the address above. Save this page as your receipt.
-          </p>
+          <>
+            {status.nothingSent ? (
+              <p className="caution">
+                This link was paid before you confirmed, so nothing was sent from your wallet.
+              </p>
+            ) : null}
+            <p>
+              The network confirms {label} reached the address above. Save this page as your receipt.
+            </p>
+          </>
         )}
 
         <div aria-live="polite">
           {status.kind === "step" ? <p>{STEP_TEXT[status.step]}</p> : null}
+          {status.kind === "looking-up" ? <p>Checking whether this link is already paid.</p> : null}
+          {status.kind === "idle" && lookup === "unpaid" ? <p>No payment has been made through this link yet.</p> : null}
           {status.kind === "verifying" ? <p>Checking this payment on the network.</p> : null}
           {status.kind === "mismatch" ? (
             <p className="error">
-              This transaction does not contain the requested payment. Treat this link as unpaid.
+              This transaction does not contain the requested payment.{" "}
+              {lookup === "unknown"
+                ? "Slip could not check for other payments of this link."
+                : "Treat this link as unpaid."}
             </p>
           ) : null}
           {status.kind === "not-found" ? (
             <p className="error">
-              The network has no record of this transaction yet. Check again in a minute.
+              The network has no record of this transaction yet. If you just paid, do not pay again.
+              Reload this page in a minute.
             </p>
           ) : null}
           {status.kind === "error" ? <p className="error" role="alert">{status.message}</p> : null}

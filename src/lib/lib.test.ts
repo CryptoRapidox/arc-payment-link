@@ -16,7 +16,7 @@ const parse = (values: Record<string, string>, mainnetEnabled = false) =>
 
 describe("parsePaymentLink", () => {
   it("round-trips a link built by the app", () => {
-    const link = { to: TO, amount: "25.50", token: "USDC", network: "testnet", note: "Logo & icons" } as const;
+    const link = { to: TO, amount: "25.50", token: "USDC", network: "testnet", note: "Logo & icons", id: null } as const;
     const query = buildPayPath(link).split("?")[1];
     expect(parsePaymentLink(new URLSearchParams(query), { mainnetEnabled: false })).toEqual({
       ok: true,
@@ -55,7 +55,7 @@ describe("buildPayPath", () => {
     vi.unstubAllEnvs();
     vi.resetModules();
   });
-  const link = { to: TO, amount: "1", token: "USDC", network: "testnet", note: "" } as const;
+  const link = { to: TO, amount: "1", token: "USDC", network: "testnet", note: "", id: null } as const;
 
   it("starts at the site root by default", () => {
     expect(buildPayPath(link)).toMatch(/^\/pay\/\?to=/);
@@ -105,7 +105,7 @@ function transferLog(token: Address, to: Address, value: bigint): Log {
 }
 
 describe("receiptPaysLink", () => {
-  const expected = { token: USDC, to: TO, value: BigInt(25_500_000) };
+  const expected = { token: USDC, to: TO, value: BigInt(25_500_000), memoId: null };
   const receipt = (logs: Log[], status: "success" | "reverted" = "success") => ({ status, logs });
 
   it("accepts the exact transfer", () => {
