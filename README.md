@@ -11,13 +11,14 @@ Slip is an independent open-source project. It is not affiliated with Arc or Cir
 - **No backend and no custody.** Payments go directly from the payer's wallet to the recipient. The app never holds funds or asks for a private key.
 - **The link holds the request.** The recipient, amount, currency, network, and note are all in the URL. Anyone with the link can read them.
 - **Payments are checked on chain.** A payment counts only if the token contract logged an exact transfer of the requested amount to the recipient.
-- **History has two sources.** Received payments are read from the network, and the list of created links stays in your browser.
+- **History has two sources.** Received payments come from the Arc explorer (or recent blocks on the network if the explorer is down), and the list of created links stays in your browser.
 
 ## Limits to know about
 
 - A link can be paid more than once. The app warns a payer only if the same browser has already paid it.
 - The note is not stored on chain, so it does not prove what a transfer was for.
-- The received payments list covers recent blocks only. Use the Arc explorer for older payments.
+- If the Arc explorer is down, the received payments list covers only about the last three hours.
+- The received payments list shows ERC-20 transfers, which is how this app pays. Native USDC sends do not appear in it.
 
 ## Run it
 

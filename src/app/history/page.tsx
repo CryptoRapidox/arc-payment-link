@@ -3,16 +3,20 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { Address } from "viem";
-import { availableNetworks, NETWORKS, TOKEN_SYMBOLS, type NetworkId } from "@/lib/networks";
+import { fetchPaymentPage } from "@/lib/explorer";
+import { availableNetworks, NETWORKS, type NetworkId } from "@/lib/networks";
 import { buildPayPath, formatAmount, shortAddress } from "@/lib/paymentLink";
 import { loadCreatedLinks, type CreatedLink } from "@/lib/storage";
-import { connectWallet, friendlyError, loadIncomingPayments, type IncomingPayment } from "@/lib/wallet";
+import { connectWallet, friendlyError, loadIncomingPayments, type IncomingPayments } from "@/lib/wallet";
 
 type Scan =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "done"; address: Address; payments: IncomingPayment[] }
+  | ({ kind: "done"; address: Address; more: "idle" | "loading" | "failed" } & IncomingPayments)
   | { kind: "error"; message: string };
+
+const formatTime = (timestamp: number) =>
+  new Date(timestamp).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 export default function HistoryPage() {
   const [links, setLinks] = useState<CreatedLink[]>([]);
@@ -29,15 +33,29 @@ export default function HistoryPage() {
     setScan({ kind: "loading" });
     try {
       const address = await connectWallet();
-      const results = await Promise.all(
-        TOKEN_SYMBOLS.map((token) => loadIncomingPayments(NETWORKS[network], address, token)),
-      );
-      const payments = results.flat().sort((a, b) => Number(b.blockNumber - a.blockNumber));
-      setScan({ kind: "done", address, payments });
+      const result = await loadIncomingPayments(NETWORKS[network], address);
+      setScan({ kind: "done", address, more: "idle", ...result });
     } catch (error) {
       setScan({ kind: "error", message: friendlyError(error) });
     }
   };
+
+  const loadMore = async () => {
+    if (scan.kind !== "done" || !scan.cursor) return;
+    setScan({ ...scan, more: "loading" });
+    try {
+      const next = await fetchPaymentPage(NETWORKS[network], scan.address, scan.cursor);
+      setScan({
+        ...scan,
+        more: "idle",
+        payments: [...scan.payments, ...next.payments],
+        cursor: next.cursor,
+      });
+    } catch {
+      setScan({ ...scan, more: "failed" });
+    }
+  };
+  const busy = scan.kind === "loading" || (scan.kind === "done" && scan.more === "loading");
 
   return (
     <div className="history-layout">
@@ -45,11 +63,12 @@ export default function HistoryPage() {
 
       <section>
         <h2>Payments you received</h2>
-        <p>Recent USDC and EURC transfers to your wallet, read directly from the network.</p>
+        <p>USDC and EURC transfers to your wallet, newest first, from the Arc explorer.</p>
         {networks.length > 1 ? (
           <select
             aria-label="Network"
             value={network}
+            disabled={busy}
             onChange={(event) => {
               setNetwork(event.target.value as NetworkId);
               setScan({ kind: "idle" });
@@ -60,23 +79,43 @@ export default function HistoryPage() {
             ))}
           </select>
         ) : null}
-        <button type="button" className="primary" onClick={loadPayments} disabled={scan.kind === "loading"}>
+        <button type="button" className="primary" onClick={loadPayments} disabled={busy}>
           {scan.kind === "loading" ? "Loading payments" : "Connect wallet and load payments"}
         </button>
 
         <div aria-live="polite">
           {scan.kind === "error" ? <p className="error">{scan.message}</p> : null}
           {scan.kind === "done" && scan.payments.length === 0 ? (
-            <p>No recent payments to {shortAddress(scan.address)}. Older ones are on the Arc explorer.</p>
+            <p>
+              {scan.cursor || scan.source === "network"
+                ? `No recent payments to ${shortAddress(scan.address)}.`
+                : `No payments to ${shortAddress(scan.address)} yet.`}
+            </p>
+          ) : null}
+          {scan.kind === "done" && scan.source === "network" ? (
+            <p className="caution">
+              The Arc explorer did not respond, so this list covers only about the last three hours.
+              Load again later for older payments.
+            </p>
           ) : null}
         </div>
 
         {scan.kind === "done" && scan.payments.length > 0 ? (
           <ul className="ledger">
             {scan.payments.map((payment) => (
-              <li key={`${payment.hash}-${payment.token}-${payment.amount}`}>
+              <li key={`${payment.hash}-${payment.logIndex}`}>
                 <span className="ledger-amount">{formatAmount(payment.amount)} {payment.token}</span>
-                <span>From <span className="address">{shortAddress(payment.from)}</span></span>
+                <span>
+                  From <span className="address">{shortAddress(payment.from)}</span>
+                  {payment.timestamp ? (
+                    <>
+                      {" on "}
+                      <time dateTime={new Date(payment.timestamp).toISOString()}>
+                        {formatTime(payment.timestamp)}
+                      </time>
+                    </>
+                  ) : null}
+                </span>
                 <a href={`${explorer}/tx/${payment.hash}`} target="_blank" rel="noreferrer">
                   View transaction
                 </a>
@@ -84,6 +123,17 @@ export default function HistoryPage() {
             ))}
           </ul>
         ) : null}
+
+        {scan.kind === "done" && scan.cursor ? (
+          <button type="button" className="text-button" onClick={loadMore} disabled={busy}>
+            {scan.more === "loading" ? "Loading older payments" : "Load older payments"}
+          </button>
+        ) : null}
+        <div aria-live="polite">
+          {scan.kind === "done" && scan.more === "failed" ? (
+            <p className="error">The Arc explorer did not respond. Try again in a moment.</p>
+          ) : null}
+        </div>
       </section>
 
       <section>

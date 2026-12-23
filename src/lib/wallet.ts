@@ -5,6 +5,7 @@ import {
   erc20Abi,
   formatUnits,
   http,
+  isAddressEqual,
   numberToHex,
   parseAbiItem,
   parseUnits,
@@ -12,7 +13,8 @@ import {
   type EIP1193Provider,
   type Hash,
 } from "viem";
-import { NETWORKS, toChain, type Network, type TokenSymbol } from "./networks";
+import { fetchPaymentPage, type IncomingPayment, type PaymentPage } from "./explorer";
+import { NETWORKS, TOKEN_SYMBOLS, toChain, type Network, type TokenSymbol } from "./networks";
 import type { PaymentLink } from "./paymentLink";
 import { receiptPaysLink } from "./verify";
 
@@ -81,6 +83,40 @@ async function switchToNetwork(network: Network) {
   }
 }
 
+const WALLET_CHECK_TIMEOUT_MS = 10_000;
+const WALLET_CHECK_RETRY_MS = 500;
+// The wallet does not offer this request, which says nothing about its connection.
+const UNSUPPORTED_REQUEST_CODES = [4100, 4200, -32601];
+
+// Wallets use their own saved RPC address, which can be outdated even when this app's works.
+// Asking for the nonce through the wallet finds that out before its signing window fails.
+export async function checkWalletConnection(
+  provider: Pick<EIP1193Provider, "request">,
+  network: Network,
+  account: Address,
+) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, WALLET_CHECK_RETRY_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        provider.request({ method: "eth_getTransactionCount", params: [account, "latest"] }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Wallet timed out")), WALLET_CHECK_TIMEOUT_MS);
+        }),
+      ]);
+      return;
+    } catch (error) {
+      if (UNSUPPORTED_REQUEST_CODES.includes(errorCode(error) ?? 0)) return;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new UserFacingError(
+    `Your wallet cannot reach ${network.name}, so nothing was sent. It may have an old network address saved. In your wallet's network settings, set the RPC URL for ${network.name} (chain ID ${network.chainId}) to ${network.rpcUrl} and try again.`,
+  );
+}
+
 async function expectedValue(network: Network, link: PaymentLink) {
   const token = network.tokens[link.token];
   // Arc's docs say to ask the token for its decimals rather than hardcoding them.
@@ -104,9 +140,15 @@ export async function payLink(
 
   onStep("connecting");
   const account = await connectWallet();
+  if (isAddressEqual(account, link.to)) {
+    throw new UserFacingError(
+      "This wallet is the one being paid, so nothing was sent. Switch to a different account in your wallet and try again.",
+    );
+  }
   await switchToNetwork(network);
 
   onStep("checking");
+  await checkWalletConnection(getProvider(), network, account);
   const client = publicClient(network);
   const { token, decimals, value } = await expectedValue(network, link);
   const balance = await client.readContract({
@@ -154,48 +196,68 @@ export async function verifyPayment(link: PaymentLink, hash: Hash): Promise<Veri
   return receiptPaysLink(receipt, { token, to: link.to, value }) ? "verified" : "mismatch";
 }
 
-export type IncomingPayment = {
-  hash: Hash;
-  from: Address;
-  amount: string;
-  token: TokenSymbol;
-  blockNumber: bigint;
-};
-
 const SCAN_BATCH_BLOCKS = BigInt(5_000);
 const SCAN_BATCHES = 4;
+// The RPC is load-balanced, and a server may not have the very latest blocks yet.
+const SCAN_HEAD_MARGIN = BigInt(4);
 
-// Reads recent transfers straight from the chain, so there is no server keeping payment records.
-export async function loadIncomingPayments(
-  network: Network,
-  to: Address,
-  token: TokenSymbol,
-): Promise<IncomingPayment[]> {
+// Reads recent transfers straight from the chain. Requests run one at a time to stay under the
+// RPC's rate limit, and the range is short: about the last three hours.
+async function scanRecentPayments(network: Network, to: Address): Promise<IncomingPayment[]> {
   const client = publicClient(network);
-  const address = network.tokens[token];
-  const decimals = await client.readContract({ address, abi: erc20Abi, functionName: "decimals" });
+  const decimals = {} as Record<TokenSymbol, number>;
+  for (const token of TOKEN_SYMBOLS) {
+    decimals[token] = await client.readContract({
+      address: network.tokens[token],
+      abi: erc20Abi,
+      functionName: "decimals",
+    });
+  }
   const event = parseAbiItem(
     "event Transfer(address indexed from, address indexed to, uint256 value)",
   );
   const zero = BigInt(0);
 
-  let toBlock = await client.getBlockNumber();
+  const head = await client.getBlockNumber();
+  let toBlock = head > SCAN_HEAD_MARGIN ? head - SCAN_HEAD_MARGIN : head;
   const payments: IncomingPayment[] = [];
-  for (let batch = 0; batch < SCAN_BATCHES && toBlock >= zero; batch += 1) {
+  for (let batch = 0; batch < SCAN_BATCHES; batch += 1) {
     const span = SCAN_BATCH_BLOCKS - BigInt(1);
     const fromBlock = toBlock > span ? toBlock - span : zero;
-    const logs = await client.getLogs({ address, event, args: { to }, fromBlock, toBlock });
+    const logs = await client.getLogs({
+      address: TOKEN_SYMBOLS.map((token) => network.tokens[token]),
+      event,
+      args: { to },
+      strict: true,
+      fromBlock,
+      toBlock,
+    });
     for (const log of [...logs].reverse()) {
+      const token = TOKEN_SYMBOLS.find((symbol) => isAddressEqual(network.tokens[symbol], log.address));
+      if (!token || log.args.value === zero) continue;
       payments.push({
         hash: log.transactionHash,
-        from: log.args.from as Address,
-        amount: formatUnits(log.args.value as bigint, decimals),
+        logIndex: log.logIndex,
+        from: log.args.from,
+        amount: formatUnits(log.args.value, decimals[token]),
         token,
-        blockNumber: log.blockNumber,
+        blockNumber: Number(log.blockNumber),
+        timestamp: log.blockTimestamp ? Number(log.blockTimestamp) * 1000 : null,
       });
     }
     if (fromBlock === zero) break;
     toBlock = fromBlock - BigInt(1);
   }
   return payments;
+}
+
+export type IncomingPayments = PaymentPage & { source: "explorer" | "network" };
+
+// The explorer has the full history. If it is down, fall back to the recent blocks on the network.
+export async function loadIncomingPayments(network: Network, to: Address): Promise<IncomingPayments> {
+  try {
+    return { ...(await fetchPaymentPage(network, to, null)), source: "explorer" };
+  } catch {
+    return { payments: await scanRecentPayments(network, to), cursor: null, source: "network" };
+  }
 }
